@@ -13,6 +13,8 @@ It has three parts:
   and a recorded verify PASS. If the hook itself fails, the commit is blocked. Two small companion hooks
   record the verdicts and check, after a commit, that what was committed is what was reviewed.
 
+A record of its first real use, including what it did not catch: [docs/CASE-STUDY.md](docs/CASE-STUDY.md).
+
 [中文说明见下方](#taskgate-中文)
 
 ## Flow
@@ -196,6 +198,13 @@ change through `rules.md` and `checks`.
 - **It reads shell commands with its own small parser.** The parser is checked against real bash in the
   tests, but it is not a shell. What it cannot read with confidence it blocks, so an unusual but harmless
   command line that mentions `git` and `commit` can be refused; run the commit as a plain command.
+- **Known gaps in that parser.** Automated reviews of the gate found command forms it does not see. Each
+  takes deliberate setup, so they are listed here and not handled. Most plant a git alias that means
+  `commit` and then use it through an indirection in the same call: `env -S` with an alias, a variable
+  such as `HOME=` in front of `bash -c`, a redirection attached to a `( )` group, a target path such as
+  `/dev/../...`, `--exec-path`, a `git config` option whose value reads like a subcommand, or one alias
+  defined in both the `alias.<name>` and the `alias.<name>.command` form. The other is a program name
+  held in a variable behind `xargs`.
 - **A PASS is a model's judgement.** `review` can miss things. `verify` runs the checks you configured and
   nothing more; with weak checks, a PASS means little.
 - **It is slow for small fixes.** Every change to what is staged needs both agents again, so a one-line
@@ -243,6 +252,8 @@ command with real bash and git and checks that the commit holds exactly the revi
   `docs`、`fact-check`、`summarize`、`tracking`。
 - **提交闸门**。一个 hook：暂存的内容没有 review 通过和 verify 通过两条记录时，拦下 `git commit`。hook 自己出错时
   也拦。另有两个配套的小 hook：一个记录结论，一个在提交之后核对提交的是不是审过的内容。
+
+第一次真实使用的记录（包括它没抓到的）：[docs/CASE-STUDY.md](docs/CASE-STUDY.md)，文末有中文摘要。
 
 ## 流程
 
@@ -374,6 +385,11 @@ subagent 的定义在 [agents/](agents/)。可以把某一个复制到项目的 
   就有没审过的内容。taskgate 在提交之后发现并警告，但拦不住。
 - **它用自己写的小解析器读 shell 命令。** 测试里拿真实的 bash 对照过，但它不是 shell。读不准的它就拦，所以少见但
   无害、又提到 `git` 和 `commit` 的命令行可能被拒绝；把提交单独写成一条普通命令即可。
+- **这个解析器已知的缺口。** 对闸门做的自动审查找到了一些它看不见的写法。每一种都需要刻意布置，所以只列在这里，
+  没有处理。大多数是先埋一个等于 `commit` 的 git 别名，再在同一次调用里绕个弯去用它：`env -S` 配别名、
+  `bash -c` 前面加 `HOME=` 这类变量、重定向挂在 `( )` 括号组上、目标路径写成 `/dev/../...`、`--exec-path`、
+  `git config` 某个选项的值看起来像子命令，或者同一个别名同时用 `alias.<name>` 和 `alias.<name>.command`
+  两种写法定义。另一种是把程序名放在变量里再交给 `xargs`。
 - **PASS 是模型的判断。** `review` 会漏。`verify` 只跑你配置的检查；检查弱，PASS 就没多少分量。
 - **小修改很慢。** 暂存内容每变一次，两个 agent 都要重跑，审查后改一行也要多跑两个 subagent。
 - **对工作区要求严。** 有未暂存的改动或未跟踪的文件时不记录 PASS，所以会留下文件的检查要把那些路径加进
