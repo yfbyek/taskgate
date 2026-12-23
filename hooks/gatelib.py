@@ -1,0 +1,909 @@
+"""Shared code for the taskgate hooks: reading a Bash command to find `git commit`, and the verdict
+records kept inside the repository's git directory.
+
+taskgate 两个 hook 共用的代码：从 Bash 命令里找出 `git commit`，以及存在仓库 git 目录里的结论记录。
+
+Standard library only; runs on Python 3.8+.
+只用标准库；Python 3.8 以上可运行。
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+
+GIT_TIMEOUT = 10  # seconds / 秒
+STATE_DIRNAME = "taskgate"
+KINDS = ("review", "verify")
+LEDGER_PREFIX = ".taskgate/tasks/"
+
+
+class Unparseable(Exception):
+    """The command text could not be split into shell words. 命令文本拆不成 shell 单词。"""
+
+
+class GateError(Exception):
+    """Something the gate needed could not be read or run. 闸门需要的东西读不了或跑不了。"""
+
+
+# --------------------------------------------------------------------------------------------------
+# Shell tokenizer
+# Shell 分词
+# --------------------------------------------------------------------------------------------------
+
+_BOUNDARY = ";&|"
+_REDIRECT = "<>"
+_WORD_END = " \t\r\n;&|()<>"
+_MAX_NESTING = 50  # levels of $( ) inside $( ); deeper than this is not a real command / 再深就不是正常命令了
+
+
+def _arithmetic_end(text, at):
+    """`text[at:]` starts with `$((`. Index of the last `)` when this is `$(( ... ))`, else None.
+    `text[at:]` 以 `$((` 开头。确实是 `$(( ... ))` 时返回最后一个 `)` 的下标，否则返回 None。"""
+    depth = 0
+    for j in range(at + 1, len(text)):
+        if text[j] == "(":
+            depth += 1
+        elif text[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return j if text[j - 1] == ")" else None
+    return None
+
+
+def _heredoc_substitutions(body, level):
+    """Command substitutions inside an unquoted here-document body; the shell runs them.
+    没加引号的 here-document 正文里的命令替换，shell 会执行它们。"""
+    found = []
+    k = 0
+    while k < len(body):
+        c = body[k]
+        if c == "\\":
+            k += 2
+        elif c == "`":
+            inner, k = _scan(body, k + 1, "`", level + 1)
+            found.append(inner)
+        elif c == "$" and body[k + 1:k + 2] == "(":
+            end = _arithmetic_end(body, k) if body.startswith("$((", k) else None
+            if end is not None:
+                k = end + 1
+            else:
+                inner, k = _scan(body, k + 2, ")", level + 1)
+                found.append(inner)
+        else:
+            k += 1
+    return found
+
+
+def _scan(text, i, closer, level=0):
+    """Tokenize `text` from index `i` up to `closer` (")" inside `$( )`, a backtick inside backticks,
+    None for the whole text). Returns (tokens, index after the closer).
+
+    A token is (kind, value, subs):
+      "word"   one shell word with quotes removed. `subs` holds the token lists of the command
+               substitutions inside it. A word whose value is None carries only the substitutions of
+               an unquoted here-document body.
+      "sep"    a command boundary: ; & | && || ( ) or a newline.
+      "redir"  a redirection operator; the word after it is its target.
+    Quoted operators stay words. Here-document bodies are consumed as data.
+
+    从下标 `i` 开始给 `text` 分词，到 `closer` 为止（`$( )` 里是 ")"，反引号里是反引号，整段文本是 None）。
+    返回（token 列表，closer 之后的下标）。token 是 (kind, value, subs)："word" 是去掉引号的一个单词，
+    `subs` 是其中各个命令替换的 token 列表，value 为 None 的 word 只带着没加引号的 here-document 正文里的
+    命令替换；"sep" 是命令边界；"redir" 是重定向符，后面那个单词是它的目标。引号里的操作符仍是单词，
+    here-document 的正文当数据吃掉。
+    """
+    if level > _MAX_NESTING:
+        raise Unparseable("command substitutions nested too deep")
+    out = []
+    word = None
+    subs = []
+    pending = []  # here-documents announced on this line: (delimiter, quoted, strip tabs)
+    depth = 0
+    n = len(text)
+
+    def flush():
+        nonlocal word, subs
+        if word is not None:
+            out.append(("word", "".join(word), subs))
+        word = None
+        subs = []
+
+    def add(chars):
+        nonlocal word
+        if word is None:
+            word = []
+        word.extend(chars)
+
+    def substitution(at):
+        # text[at] is a backtick, or "$" followed by "(". Returns the index after the substitution.
+        # text[at] 是反引号，或者后面跟着 "(" 的 "$"。返回这个替换之后的下标。
+        if text.startswith("$((", at):
+            end = _arithmetic_end(text, at)
+            if end is not None:  # arithmetic, not a command / 是算术，不是命令
+                add(text[at:end + 1])
+                return end + 1
+        if text[at] == "`":
+            inner, end = _scan(text, at + 1, "`", level + 1)
+        else:
+            inner, end = _scan(text, at + 2, ")", level + 1)
+        subs.append(inner)
+        add("$()")  # keeps the word non-literal / 让这个单词不被当成字面量
+        return end
+
+    def heredoc_bodies(at):
+        # `at` is the start of the line after the one that announced the here-documents.
+        # `at` 是声明 here-document 的那一行之后一行的开头。
+        found = []
+        for delimiter, quoted, strip_tabs in pending:
+            lines = []
+            while at < n:
+                end = text.find("\n", at)
+                line = text[at:n if end < 0 else end]
+                at = n if end < 0 else end + 1
+                if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+                    break
+                lines.append(line)
+            if not quoted:
+                found.extend(_heredoc_substitutions("\n".join(lines), level))
+        del pending[:]
+        if found:
+            out.append(("word", None, found))
+        return at
+
+    while i < n:
+        c = text[i]
+        if c == "`" and closer == "`":
+            flush()
+            return out, i + 1
+        if c == "\\":
+            if i + 1 >= n:
+                raise Unparseable("trailing backslash")
+            if text[i + 1] != "\n":  # backslash-newline is a line continuation / 反斜杠加换行是续行
+                add(text[i + 1])
+            i += 2
+        elif c == "'":
+            end = text.find("'", i + 1)
+            if end < 0:
+                raise Unparseable("unterminated single quote")
+            add(text[i + 1:end])
+            i = end + 1
+        elif c == "$" and text[i + 1:i + 2] == "'":  # $'...' with backslash escapes / 带反斜杠转义的 $'...'
+            add("")
+            i += 2
+            while True:
+                if i >= n:
+                    raise Unparseable("unterminated $' quote")
+                if text[i] == "\\" and i + 1 < n:
+                    add(text[i + 1])
+                    i += 2
+                elif text[i] == "'":
+                    i += 1
+                    break
+                else:
+                    add(text[i])
+                    i += 1
+        elif c == '"':
+            add("")
+            i += 1
+            while True:
+                if i >= n:
+                    raise Unparseable("unterminated double quote")
+                d = text[i]
+                if d == '"':
+                    i += 1
+                    break
+                if d == "\\" and i + 1 < n and text[i + 1] in '"\\$`\n':
+                    if text[i + 1] != "\n":
+                        add(text[i + 1])
+                    i += 2
+                elif d == "`" or (d == "$" and text[i + 1:i + 2] == "("):
+                    i = substitution(i)
+                else:
+                    add(d)
+                    i += 1
+        elif c == "`" or (c == "$" and text[i + 1:i + 2] == "("):
+            i = substitution(i)
+        elif c in " \t\r":
+            flush()
+            i += 1
+        elif c == "#" and word is None:  # comment to the end of the line / 注释到行尾
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+        elif c == "\n":
+            flush()
+            i += 1
+            if pending:
+                i = heredoc_bodies(i)
+            out.append(("sep", "\n", []))
+        elif c == "(":
+            flush()
+            depth += 1
+            out.append(("sep", "(", []))
+            i += 1
+        elif c == ")":
+            flush()
+            if closer == ")" and depth == 0:
+                return out, i + 1
+            depth = max(0, depth - 1)
+            out.append(("sep", ")", []))
+            i += 1
+        elif c in _BOUNDARY or c in _REDIRECT:
+            # `2>` and `1>&2`: the digits are a file descriptor, not an argument.
+            # `2>`、`1>&2`：前面的数字是文件描述符，不是参数。
+            if c in _REDIRECT and word is not None and "".join(word).isdigit() and not subs:
+                word = None
+            flush()
+            j = i
+            while j < n and (text[j] in _BOUNDARY or text[j] in _REDIRECT):
+                j += 1
+            op = text[i:j]
+            if op[-1] in _REDIRECT and text[j:j + 1] == "(":
+                # Process substitution, `<( ... )` or `>( ... )`: a command that runs before the one it
+                # is an argument of. 进程替换 `<( ... )`、`>( ... )`：先于它所在的命令运行的命令。
+                if len(op) > 1:
+                    out.append(("redir" if any(ch in _REDIRECT for ch in op[:-1]) else "sep", op[:-1], []))
+                inner, i = _scan(text, j + 1, ")", level + 1)
+                subs.append(inner)
+                add("<()")
+                continue
+            if op.endswith("<<") and not op.endswith("<<<"):
+                # A here-document. Read its delimiter now; its body starts on the next line.
+                # here-document：现在读分隔词，正文从下一行开始。
+                if any(ch in _BOUNDARY for ch in op):
+                    out.append(("sep", op[:-2], []))
+                strip_tabs = text[j:j + 1] == "-"
+                if strip_tabs:
+                    j += 1
+                while j < n and text[j] in " \t":
+                    j += 1
+                delimiter = []
+                quoted = False
+                while j < n and text[j] not in _WORD_END:
+                    if text[j] in "'\"":
+                        end = text.find(text[j], j + 1)
+                        if end < 0:
+                            raise Unparseable("unterminated here-document delimiter")
+                        delimiter.append(text[j + 1:end])
+                        quoted = True
+                        j = end + 1
+                    elif text[j] == "\\" and j + 1 < n:
+                        delimiter.append(text[j + 1])
+                        quoted = True
+                        j += 2
+                    else:
+                        delimiter.append(text[j])
+                        j += 1
+                if not delimiter:
+                    raise Unparseable("here-document without a delimiter")
+                pending.append(("".join(delimiter), quoted, strip_tabs))
+            else:
+                out.append(("redir" if any(ch in _REDIRECT for ch in op) else "sep", op, []))
+            i = j
+        else:
+            add(c)
+            i += 1
+    if closer is not None:
+        raise Unparseable("unterminated command substitution")
+    flush()
+    return out, n
+
+
+def tokenize(text):
+    """Tokens of a whole shell command. See _scan. 整条 shell 命令的 token，见 _scan。"""
+    return _scan(text, 0, None)[0]
+
+
+# --------------------------------------------------------------------------------------------------
+# Finding `git commit`
+# 找 `git commit`
+# --------------------------------------------------------------------------------------------------
+
+_ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "for", "!", "{", "}", "time"}
+_LOOPS = {"while", "until", "for"}
+_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
+# Commands that cannot change what is staged and do not run other commands.
+# 不会改动暂存区、也不会去运行别的命令的命令。
+_HARMLESS = {"echo", "printf", "cat", "date", "true", "false", ":", "pwd", "test", "[", "[[", "sleep", "set",
+             "wait", "grep", "rg", "man", "which", "type", "whereis", "tldr", "help", "ls", "head", "tail", "wc"}
+# Programs that run the command given to them, unchanged and at once.
+# 原样、立即运行交给它的命令的程序。
+_TRANSPARENT = {"env", "command", "builtin", "exec", "nohup", "nice", "ionice", "sudo", "doas", "timeout",
+                "stdbuf", "caffeinate", "noglob", "nocorrect", "chronic"}
+# Commands that append arguments of their own to the command they run.
+# 会给所运行的命令追加参数的命令。
+_ARGUMENT_FEEDERS = {"xargs", "find", "parallel"}
+# git subcommands that leave the index alone. 不动暂存区的 git 子命令。
+_GIT_READONLY = {"status", "log", "show", "diff", "rev-parse", "rev-list", "ls-files", "ls-tree", "write-tree",
+                 "cat-file", "blame", "shortlog", "describe", "version", "help", "branch", "tag", "remote", "fetch",
+                 "config", "for-each-ref", "reflog", "grep", "check-ignore", "merge-base", "name-rev"}
+# git built-ins; an alias cannot replace one, so no alias lookup is needed for them.
+# git 内置命令；别名不能覆盖内置命令，所以不用查别名。
+_GIT_BUILTINS = _GIT_READONLY | {
+    "add", "am", "apply", "archive", "bisect", "bundle", "checkout", "cherry-pick", "clean", "clone",
+    "commit-graph", "commit-tree", "format-patch", "gc", "init", "merge", "mv", "notes", "pull", "push",
+    "rebase", "reset", "restore", "revert", "rm", "stash", "submodule", "switch", "update-index", "worktree",
+}
+# Environment variables that point git at another repository or index.
+# 会让 git 指向别的仓库或别的暂存区的环境变量。
+_REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+             "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"}
+_GIT_OPTS_WITH_VALUE = {"--namespace", "--super-prefix", "--config-env"}
+_COMMIT_SHORT_WITH_VALUE = set("mFCct")
+_COMMIT_LONG_WITH_VALUE = {"--message", "--file", "--author", "--date", "--reuse-message", "--reedit-message",
+                           "--fixup", "--squash", "--template", "--cleanup", "--trailer"}
+_COMMIT_PARTIAL = ("--patch", "--interactive", "--include", "--only", "--pathspec-from-file")
+_LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
+
+
+class Attempt(object):
+    """One `git commit` found in a command. 命令里找到的一次 `git commit`。
+
+    dir       directory git would run in, or None when it cannot be worked out
+              git 会在哪个目录运行；判断不出时是 None
+    problems  reasons to refuse it before looking at verdicts (see PROBLEM_TEXT)
+              不用看结论就该拒绝的原因（见 PROBLEM_TEXT）
+    """
+
+    def __init__(self, directory, problems):
+        self.dir = directory
+        self.problems = sorted(set(problems))
+
+    def add(self, problem):
+        self.problems = sorted(set(self.problems + [problem]))
+
+    def __repr__(self):
+        return "Attempt(dir=%r, problems=%r)" % (self.dir, self.problems)
+
+
+PROBLEM_TEXT = {
+    "all": "`git commit -a` commits tracked files as they are on disk, not the staged tree that was reviewed.",
+    "pathspec": "`git commit <path>` (also through xargs or find) commits those files as they are on disk, not "
+                "the staged tree that was reviewed.",
+    "partial": "`--patch`, `--interactive`, `--include`, `--only` and `--pathspec-from-file` choose content at "
+               "commit time, so it is not the staged tree that was reviewed.",
+    "preceded": "another command in the same Bash call runs before `git commit`, or alongside it (a loop, `&`, "
+                "`trap`), and could change what is staged after this check. Run `git commit` as a Bash call of "
+                "its own (only `cd` may come first).",
+    "override": "GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, --git-dir, --work-tree or --bare points git somewhere "
+                "this check cannot follow.",
+    "unknown-dir": "the directory for the commit depends on a variable, a command substitution or `cd -`. Use a "
+                   "literal path.",
+    "unparseable": "the command could not be read reliably and it mentions git and commit. Run `git commit` as a "
+                   "plain command of its own.",
+    "shell-alias": "the git alias runs a shell command that commits. Use plain `git commit`.",
+}
+
+
+class _State(object):
+    def __init__(self, text, cwd, home, alias_lookup):
+        self.text = text
+        self.dir = cwd
+        self.home = home
+        self.alias_lookup = alias_lookup
+        self.prior = False  # a command that could change the index has been seen / 已出现可能改暂存区的命令
+        self.attempts = []
+
+
+def _resolve(base, path, home):
+    """`path` as git or cd would see it from `base`; None when it is not a literal path.
+    从 `base` 看 `path` 是哪里；不是字面路径时返回 None。"""
+    for prefix in ("${HOME}", "$HOME"):
+        if path == prefix or path.startswith(prefix + "/"):
+            path = home + path[len(prefix):]
+            break
+    if base is None or any(ch in path for ch in "$`*?"):
+        return None
+    if path == "~":
+        path = home
+    elif path.startswith("~/"):
+        path = os.path.join(home, path[2:])
+    elif path.startswith("~"):
+        return None
+    return os.path.normpath(os.path.join(base, path))
+
+
+def _commit_flags(args):
+    """Problems in the arguments after `git commit`, or None for a commit that will not happen
+    (--dry-run, --help). `git commit` 后面的参数有什么问题；不会真的提交时（--dry-run、--help）返回 None。"""
+    problems = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            if args[i + 1:]:
+                problems.append("pathspec")
+            break
+        if arg.startswith("--"):
+            name = arg.split("=", 1)[0]
+            if name in ("--dry-run", "--help"):
+                return None
+            if name == "--all":
+                problems.append("all")
+            elif any(option.startswith(name) for option in _COMMIT_PARTIAL):  # git accepts abbreviations
+                problems.append("partial")
+            if name in _COMMIT_LONG_WITH_VALUE and "=" not in arg:
+                i += 1
+        elif arg.startswith("-") and len(arg) > 1:
+            cluster = arg[1:]
+            for k, flag in enumerate(cluster):
+                if flag == "h":
+                    return None
+                if flag == "a":
+                    problems.append("all")
+                elif flag in "pio":
+                    problems.append("partial")
+                if flag in _COMMIT_SHORT_WITH_VALUE:
+                    if k == len(cluster) - 1:
+                        i += 1  # the value is the next word / 值是下一个单词
+                    break
+                if flag in "Su":  # optional value attached to the flag / 可选的值紧跟在后面
+                    break
+        else:
+            problems.append("pathspec")
+        i += 1
+    return problems
+
+
+def _git(args, env_words, state):
+    """Handle one `git ...` invocation. 处理一次 `git ...` 调用。"""
+    problems = []
+    directory = state.dir
+    inline_aliases = {}  # from `-c alias.name=value` / 来自 `-c alias.name=value`
+    for word in env_words:
+        if word.split("=", 1)[0] in _REPO_ENV:
+            problems.append("override")
+    sub, rest = None, []
+    for _ in range(6):  # each round follows one alias / 每一轮展开一层别名
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "-C":
+                directory = _resolve(directory, args[i + 1], state.home) if i + 1 < len(args) else None
+                i += 2
+            elif arg == "-c":
+                setting = args[i + 1] if i + 1 < len(args) else ""
+                if setting.startswith("alias.") and "=" in setting:
+                    name, value = setting[len("alias."):].split("=", 1)
+                    inline_aliases[name] = value
+                i += 2
+            elif arg in _GIT_OPTS_WITH_VALUE:
+                i += 2
+            elif arg in ("--git-dir", "--work-tree"):
+                problems.append("override")
+                i += 2
+            elif arg.startswith(("--git-dir=", "--work-tree=")) or arg == "--bare":
+                problems.append("override")
+                i += 1
+            elif arg.startswith("-"):
+                i += 1
+            else:
+                break
+        if i >= len(args):
+            return
+        sub, rest = args[i], args[i + 1:]
+        if sub == "commit" or sub in _GIT_BUILTINS:
+            break
+        alias = inline_aliases.get(sub)
+        if alias is None:
+            if directory is None:
+                # The alias cannot be looked up, so this may be a commit. 查不了别名，所以它可能是提交。
+                state.attempts.append(Attempt(None, problems + ["unknown-dir"]))
+                state.prior = True
+                return
+            alias = state.alias_lookup(directory, sub)
+        if not alias:
+            break
+        if alias.startswith("!"):
+            if re.search(r"\bcommit\b", alias):
+                state.attempts.append(Attempt(directory, problems + ["shell-alias"]))
+            state.prior = True
+            return
+        try:
+            args = shlex.split(alias) + rest
+        except ValueError:
+            state.attempts.append(Attempt(directory, problems + ["unparseable"]))
+            state.prior = True
+            return
+
+    if sub != "commit":
+        if sub not in _GIT_READONLY:
+            state.prior = True
+        return
+    flag_problems = _commit_flags(rest)
+    if flag_problems is None:
+        return
+    problems.extend(flag_problems)
+    if directory is None:
+        problems.append("unknown-dir")
+    if state.prior:
+        problems.append("preceded")
+    state.attempts.append(Attempt(directory, problems))
+    state.prior = True  # a later commit in the same call has a different tree / 同一次调用里再提交，树已不同
+
+
+def _shell(rest, state):
+    """`bash -c '...'` and friends: inspect the script. A shell that reads its script from a file or
+    from stdin cannot be inspected. `bash -c '...'` 这类：检查脚本。从文件或 stdin 读脚本的 shell 查不了。"""
+    for k, arg in enumerate(rest):
+        if arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]:
+            script = [word for word in rest[k + 1:] if word != "--"]
+            if script:
+                saved = state.dir
+                _walk(script[0], state)
+                state.dir = saved
+                return
+            break
+    if _LOOSE_COMMIT.search(state.text):
+        state.attempts.append(Attempt(state.dir, ["unparseable"]))
+    state.prior = True
+
+
+def _dispatch(head, rest, env_words, state):
+    """Run the handler for a command whose name is `head`. Returns False when `head` is not one this
+    module understands. 按命令名 `head` 调对应的处理；不认识这个名字时返回 False。"""
+    if head == "git":
+        _git(rest, env_words, state)
+    elif head in _SHELLS:
+        _shell(rest, state)
+    elif head == "eval":
+        _walk(" ".join(rest), state)
+    else:
+        return False
+    return True
+
+
+def _command(words, state):
+    """Classify one simple command and update the state. 判断一条简单命令是什么，并更新状态。"""
+    # Substitutions run before the command they sit in, in a subshell of their own.
+    # 命令替换先于所在的命令执行，而且在自己的子 shell 里。
+    for _, subs in words:
+        for inner in subs:
+            saved = state.dir
+            _walk_tokens(inner, state)
+            state.dir = saved
+    argv = [word for word, _ in words if word is not None]
+    env_words = []
+    i = 0
+    while i < len(argv):
+        if _ASSIGN.match(argv[i]):
+            env_words.append(argv[i])
+        elif argv[i] in _LOOPS:
+            state.prior = True  # a loop body runs again after whatever follows it / 循环体会在后面的命令之后再跑
+        elif argv[i].startswith("-") and i > 0 and argv[i - 1] == "time":
+            pass  # `time -p` / `time -p`
+        elif argv[i] not in _KEYWORDS:
+            break
+        i += 1
+    if i >= len(argv):
+        return
+    head = os.path.basename(argv[i])
+    rest = argv[i + 1:]
+    if _dispatch(head, rest, env_words, state):
+        return
+    if head in ("cd", "pushd"):
+        if not rest:
+            state.dir = state.home
+        elif rest[0] == "-":
+            state.dir = None
+        else:
+            state.dir = _resolve(state.dir, rest[0], state.home)
+    elif head == "popd":
+        state.dir = None
+    elif head == "trap":
+        # The action runs later, after everything else in the call. 动作稍后才执行，在这次调用的其他命令之后。
+        before = len(state.attempts)
+        if rest:
+            _walk(rest[0], state)
+        for attempt in state.attempts[before:]:
+            attempt.add("preceded")
+        state.prior = True
+    elif head in _HARMLESS:
+        return
+    else:
+        # Some other program. It may be a wrapper that runs git: env, sudo, xargs, find -exec, ...
+        # 别的程序。它可能是个会去运行 git 的包装命令：env、sudo、xargs、find -exec 等。
+        for j in range(i + 1, len(argv)):
+            name = os.path.basename(argv[j])
+            if name == "git" or name in _SHELLS or name == "eval":
+                before = len(state.attempts)
+                between = argv[i + 1:j]
+                _dispatch(name, argv[j + 1:], env_words + [w for w in between if _ASSIGN.match(w)], state)
+                for attempt in state.attempts[before:]:
+                    if head in _ARGUMENT_FEEDERS:
+                        attempt.add("pathspec")
+                    elif head not in _TRANSPARENT:
+                        # A program this module does not know (a function definition, watch, ssh, ...):
+                        # when and where the commit runs is unknown.
+                        # 不认识的程序（函数定义、watch、ssh 等）：提交什么时候、在哪里执行都不知道。
+                        attempt.add("unparseable")
+                    elif head == "env" and any(w in ("-C", "--chdir") or w.startswith("--chdir=") for w in between):
+                        attempt.add("unknown-dir")
+                break
+        else:
+            # `$GIT commit`: the program name is a variable. `$GIT commit`：程序名是变量。
+            if "$" in argv[i] and "commit" in rest:
+                state.attempts.append(Attempt(state.dir, ["unparseable"]))
+        state.prior = True
+
+
+def _walk_tokens(tokens, state):
+    current = []
+    skip_target = False
+    groups = []  # one entry per open "(": the directory to restore, and where its attempts start
+    mark = len(state.attempts)  # attempts made by the most recent command or group / 最近一条命令或一组括号的提交
+
+    def run():
+        nonlocal current, mark
+        if current:
+            mark = len(state.attempts)
+            _command(current, state)
+        current = []
+
+    for kind, value, subs in tokens:
+        if kind == "sep":
+            run()
+            skip_target = False
+            if value == "(":
+                groups.append((state.dir, len(state.attempts)))
+            elif value == ")":
+                if groups:
+                    state.dir, mark = groups.pop()  # a subshell's cd ends with it / 子 shell 里的 cd 随它结束
+            elif value.endswith("&") and not value.endswith("&&") and "|" not in value:
+                # Background: it runs alongside whatever follows. 后台运行：和后面的命令同时跑。
+                for attempt in state.attempts[mark:]:
+                    attempt.add("preceded")
+                state.prior = True
+        elif kind == "redir":
+            skip_target = True
+        elif skip_target:
+            skip_target = False  # the redirection target / 重定向的目标
+        else:
+            current.append((value, subs))
+    run()
+
+
+def _walk(text, state):
+    try:
+        tokens = tokenize(text)
+    except (Unparseable, RecursionError):  # RecursionError: substitutions nested absurdly deep / 嵌套深得离谱
+        if _LOOSE_COMMIT.search(text):
+            state.attempts.append(Attempt(state.dir, ["unparseable"]))
+        state.prior = True
+        return
+    _walk_tokens(tokens, state)
+
+
+def git_alias(directory, name):
+    """The value of git alias `name` as seen from `directory`, or None. 从 `directory` 看到的 git 别名的值。"""
+    try:
+        done = subprocess.run(["git", "-C", directory, "config", "--get", "alias." + name],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    value = done.stdout.decode("utf-8", "replace").strip()
+    return value if done.returncode == 0 and value else None
+
+
+def inspect_command(command, cwd, home=None, alias_lookup=git_alias):
+    """Every `git commit` in a Bash command, in the order it is written.
+    一条 Bash 命令里的每一次 `git commit`，按书写顺序。"""
+    # Quotes and backslashes can split the word: g\it, 'g'it. 引号和反斜杠能把这个词拆开：g\it、'g'it。
+    if not re.search(r"\bgit\b", re.sub(r"[\\'\"]", "", command)):
+        return []
+    state = _State(command, cwd, home or os.path.expanduser("~"), alias_lookup)
+    _walk(command, state)
+    return state.attempts
+
+
+# --------------------------------------------------------------------------------------------------
+# Repository state and verdict records
+# 仓库状态和结论记录
+# --------------------------------------------------------------------------------------------------
+
+def run_git(directory, *args):
+    """Run git in `directory` and return stdout; raise GateError when it fails.
+    在 `directory` 里跑 git，返回标准输出；失败就抛 GateError。"""
+    try:
+        done = subprocess.run(("git", "-C", directory) + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GateError("could not run git %s: %s" % (" ".join(args), exc))
+    if done.returncode != 0:
+        detail = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise GateError("git %s failed: %s" % (" ".join(args), detail[-1] if detail else "exit %d" % done.returncode))
+    return done.stdout.decode("utf-8", "replace")
+
+
+def staged_tree(directory):
+    """Hash of the tree `git commit` would record: the index as it is now.
+    `git commit` 会记下的那棵树的哈希，也就是现在的暂存区。"""
+    tree = run_git(directory, "write-tree").strip()
+    if not re.match(r"^[0-9a-f]{40,64}$", tree):
+        raise GateError("git write-tree returned %r" % tree)
+    return tree
+
+
+def state_dir(directory):
+    """Where taskgate keeps its records: inside the git directory, shared by all worktrees, never committed.
+    taskgate 放记录的地方：在 git 目录里，各个 worktree 共用，不会被提交。"""
+    common = run_git(directory, "rev-parse", "--git-common-dir").strip()
+    return os.path.join(os.path.normpath(os.path.join(directory, common)), STATE_DIRNAME)
+
+
+def toplevel(directory):
+    return run_git(directory, "rev-parse", "--show-toplevel").strip()
+
+
+def gate_enabled(directory):
+    """Read gate.enabled from <repo>/.taskgate/config.json. No file means enabled; a file that cannot be
+    read, or a value that is not true/false, raises GateError.
+    读 <仓库>/.taskgate/config.json 的 gate.enabled。没有文件算开启；文件读不了、值不是 true/false 就抛 GateError。"""
+    path = os.path.join(toplevel(directory), ".taskgate", "config.json")
+    if not os.path.exists(path):
+        return True
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise GateError("%s cannot be read: %s" % (path, exc))
+    if not isinstance(config, dict):
+        raise GateError("%s must hold a JSON object" % path)
+    gate = config.get("gate", {})
+    if not isinstance(gate, dict):
+        raise GateError("%s: \"gate\" must be an object" % path)
+    enabled = gate.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise GateError("%s: gate.enabled must be true or false" % path)
+    return enabled
+
+
+def dirty_paths(directory):
+    """Paths whose content on disk differs from what is staged: unstaged edits, untracked files, and
+    files flagged assume-unchanged or skip-worktree, whose edits git status does not show.
+    The task ledger under .taskgate/tasks/ is left out.
+    磁盘内容和暂存区不一样的路径：没暂存的改动、没跟踪的文件，以及标了 assume-unchanged 或 skip-worktree 的文件
+    （它们的改动 git status 不显示）。.taskgate/tasks/ 下的任务台账不算。"""
+    raw = run_git(directory, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    fields = raw.split("\0")
+    out = []
+    i = 0
+    while i < len(fields):
+        entry = fields[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        index_state, tree_state, path = entry[0], entry[1], entry[3:]
+        if index_state in "RC":
+            i += 1  # the original path of a rename or copy / 改名或复制的原路径
+        if entry[:2] == "??":
+            if not path.startswith(LEDGER_PREFIX):
+                out.append("untracked: " + path)
+        elif tree_state != " ":
+            out.append("not staged: " + path)
+    # `git ls-files -v` tags: lower case = assume-unchanged, "S" = skip-worktree.
+    # `git ls-files -v` 的标记：小写 = assume-unchanged，"S" = skip-worktree。
+    for entry in run_git(directory, "ls-files", "-v", "-z").split("\0"):
+        if len(entry) > 2 and (entry[0].islower() or entry[0] == "S"):
+            out.append("hidden from git status: " + entry[2:])
+    return out
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(data, out, indent=2, sort_keys=True)
+            out.write("\n")
+        os.replace(temp, path)
+    except BaseException:
+        if os.path.exists(temp):
+            os.unlink(temp)
+        raise
+
+
+def verdict_path(state, tree, kind):
+    return os.path.join(state, "verdicts", "%s.%s.json" % (tree, kind))
+
+
+def write_verdict(state, record):
+    _write_json(verdict_path(state, record["tree"], record["kind"]), record)
+
+
+def read_verdict(state, tree, kind):
+    """The recorded verdict for (tree, kind): "PASS", "FAIL", or None when there is none.
+    A record that cannot be read raises GateError.
+    (tree, kind) 的结论："PASS"、"FAIL"，没有记录时是 None。记录读不了就抛 GateError。"""
+    path = verdict_path(state, tree, kind)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise GateError("verdict record %s cannot be read: %s" % (path, exc))
+    if (not isinstance(record, dict) or record.get("tree") != tree or record.get("kind") != kind
+            or record.get("verdict") not in ("PASS", "FAIL")):
+        raise GateError("verdict record %s is not a valid %s record for this tree" % (path, kind))
+    return record["verdict"]
+
+
+def remove_verdict(state, tree, kind):
+    try:
+        os.unlink(verdict_path(state, tree, kind))
+    except OSError:
+        pass
+
+
+def head_commit(directory):
+    """The commit HEAD points at, or None in a repository with no commits yet.
+    HEAD 指向的提交；仓库还没有提交时是 None。"""
+    try:
+        return run_git(directory, "rev-parse", "--verify", "--quiet", "HEAD").strip() or None
+    except GateError:
+        return None
+
+
+def allowed_path(state):
+    return os.path.join(state, "allowed.json")
+
+
+def write_allowed(state, tree, head):
+    """Note the tree the gate has just let a commit through for, for the post-commit check.
+    记下闸门刚刚放行的是哪棵树，给提交后的核对用。"""
+    _write_json(allowed_path(state), {"tree": tree, "head": head, "time": now()})
+
+
+def take_allowed(state, keep):
+    """Read the note left by write_allowed. `keep(note)` says whether to leave it in place.
+    读 write_allowed 留下的记录。`keep(note)` 决定要不要留着它。"""
+    try:
+        with open(allowed_path(state), encoding="utf-8") as handle:
+            note = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(note, dict):
+        return None
+    if not keep(note):
+        try:
+            os.unlink(allowed_path(state))
+        except OSError:
+            pass
+    return note
+
+
+def rejection_path(state, kind):
+    return os.path.join(state, "rejected.%s.json" % kind)
+
+
+def write_rejection(state, kind, data):
+    _write_json(rejection_path(state, kind), data)
+
+
+def read_rejection(state, kind):
+    """The last verdict of this kind that the recorder refused, or None. 记录脚本最近一次拒收的这类结论。"""
+    try:
+        with open(rejection_path(state, kind), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def log_event(state, event):
+    """Append one line to the local log. The log is for people; the gate never reads it.
+    往本地日志追加一行。日志给人看，闸门不读它。"""
+    try:
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, "log.jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(dict(event, time=now()), sort_keys=True) + "\n")
+    except OSError:
+        pass

@@ -1,0 +1,240 @@
+"""Unit tests for the command inspector: which Bash commands count as a `git commit`, and which of
+those the gate refuses outright.
+
+命令解析的单元测试：哪些 Bash 命令算一次 `git commit`，其中哪些闸门直接拒绝。
+"""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks"))
+import gatelib  # noqa: E402
+
+CWD = "/work/repo"
+HOME = "/home/dev"
+
+ALIASES = {
+    "ci": "commit",
+    "ca": "commit -a",
+    "st": "status",
+    "cm": "-c commit.verbose=false commit -a",
+    "save": "!git add -A && git commit -m save",
+}
+
+
+def inspect(command):
+    return gatelib.inspect_command(command, CWD, home=HOME, alias_lookup=lambda _dir, name: ALIASES.get(name))
+
+
+class NotACommit(unittest.TestCase):
+    """Commands the gate must leave alone. 闸门不该管的命令。"""
+
+    CASES = [
+        "ls -la",
+        "git status",
+        "git log --grep=commit",
+        "git show HEAD:commit.txt",
+        "git commit-graph write",
+        'echo "git commit -m x"',
+        'grep -rn "git commit" docs/',
+        "git commit --dry-run",
+        "git commit --help",
+        "git st",
+        "python3 -c 'print(1)'",
+        "man git commit",
+        "gh pr create --body $'Don\\'t forget to git commit later'",
+        "cat <<'END-NOTES' > notes.md\nIt's a note about git commit\nEND-NOTES",
+        "cat <<\\EOF > n.md\nIt's about git commit\nEOF",
+        "",
+    ]
+
+    def test_cases(self):
+        for command in self.CASES:
+            with self.subTest(command=command):
+                self.assertEqual(inspect(command), [])
+
+
+class CleanCommit(unittest.TestCase):
+    """Commits of the staged tree, nothing else in the way: the gate goes on to look up verdicts.
+    只提交暂存区、前面没有别的命令：闸门接着去查结论。"""
+
+    CASES = [
+        ('git commit -m "msg"', CWD),
+        ("git commit -F /tmp/msg.txt", CWD),
+        ("git commit --amend --no-edit", CWD),
+        ("git   commit", CWD),
+        ("git -C sub commit -m x", CWD + "/sub"),
+        ("cd /abs/other && git commit -m x", "/abs/other"),
+        ("cd pkg; git -C inner commit -m x", CWD + "/pkg/inner"),
+        ("cd ~/proj && git commit -m x", HOME + "/proj"),
+        ("(cd pkg && git commit -m x)", CWD + "/pkg"),
+        ('git commit -m "fix (scope): a; b && c | d"', CWD),
+        ("git commit -m \"it's fine\"", CWD),
+        ("git commit -m x && git push", CWD),
+        ("git commit -m x > /dev/null 2>&1", CWD),
+        ("git -c user.name=x commit -m y", CWD),
+        ("echo start && git commit -m x", CWD),
+        ("git status && git commit -m x", CWD),
+        ("git commit -S -m x", CWD),
+        ('git commit --author="A <a@example.com>" -m x', CWD),
+        ("git commit -m a -m b", CWD),
+        ("git commit -qm x", CWD),
+        ("git commit --no-verify -m x", CWD),
+        ("git commit --message x --cleanup strip", CWD),
+        ("/usr/bin/git commit -m x", CWD),
+        ("FOO=1 git commit -m x", CWD),
+        ("env LANG=C git commit -m x", CWD),
+        ("command git commit -m x", CWD),
+        ("sudo git commit -m x", CWD),
+        ("if true; then git commit -m x; fi", CWD),
+        ('bash -c "git commit -m x"', CWD),
+        ("sh -lc 'cd pkg && git commit -m x'", CWD + "/pkg"),
+        ('eval "git commit -m x"', CWD),
+        ("echo $(git commit -m x)", CWD),
+        ("echo `git commit -m x`", CWD),
+        ("git ci -m x", CWD),
+        ("echo hi # git add .\ngit commit -m x", CWD),
+        ("git commit \\\n  -m x", CWD),
+        ("git commit -m \"$(cat <<'EOF'\nfix: don't crash\n\nBody (with parens) and a 'quote'.\nEOF\n)\"", CWD),
+        ("set -euo pipefail\ngit commit -m x", CWD),
+        ('[[ -n "$CI" ]] || git commit -m x', CWD),
+        ("git branch --show-current && git commit -m x", CWD),
+        ('cd "$HOME/proj" && git commit -m x', HOME + "/proj"),
+        ("caffeinate -i git commit -m x", CWD),
+        ("time -p git commit -m x", CWD),
+        ("noglob git commit -m x", CWD),
+        ("git commit -m x |& tee commit.log", CWD),
+        ('git commit -m "v$((1 + 2))"', CWD),
+        # A directory change inside a subshell or a substitution stays there.
+        # 子 shell 和命令替换里的 cd 不影响外面。
+        ('git commit -m "$(cd ../other && git log -1 --format=%s)"', CWD),
+        ("(cd ../other && git status --short) ; git commit -m x", CWD),
+        ("bash -c 'cd ../other && git status --short'; git commit -m x", CWD),
+    ]
+
+    def test_cases(self):
+        for command, want_dir in self.CASES:
+            with self.subTest(command=command):
+                attempts = inspect(command)
+                self.assertEqual(len(attempts), 1, attempts)
+                self.assertEqual(attempts[0].problems, [])
+                self.assertEqual(attempts[0].dir, want_dir)
+
+
+class RefusedCommit(unittest.TestCase):
+    """Commits the gate refuses whatever the verdicts say. 不管有没有结论，闸门都拒绝的提交。"""
+
+    CASES = [
+        # Would commit more than the staged tree. 提交的内容会超出暂存区。
+        ("git commit -a -m x", "all"),
+        ("git commit -am x", "all"),
+        ("git commit --all -m x", "all"),
+        ("git commit \\\n -a -m x", "all"),
+        ("git ca -m x", "all"),
+        ("git commit -m x file.go", "pathspec"),
+        ("git commit file.go -m x", "pathspec"),
+        ("git commit -m x -- a.go b.go", "pathspec"),
+        ("git commit -p", "partial"),
+        ("git commit --patch", "partial"),
+        ("git commit --interactive", "partial"),
+        ("git commit -i file.go -m x", "partial"),
+        ("git commit --only file.go -m x", "partial"),
+        ("git commit --inter", "partial"),
+        # Something earlier in the same call could change the staged tree after the gate looked.
+        # 同一次调用里前面的命令可能在闸门看过之后改掉暂存区。
+        ("git add . && git commit -m x", "preceded"),
+        ("git add .\ngit commit -m x", "preceded"),
+        ("git add . ; git commit -m x", "preceded"),
+        ("make fmt && git commit -m x", "preceded"),
+        ("echo hi # note\ngit add .\ngit commit -m x", "preceded"),
+        ('bash -c "git add . && git commit -m x"', "preceded"),
+        ('git commit -m "$(git add -A; echo msg)"', "preceded"),
+        ("./scripts/prepare.sh | git commit -F -", "preceded"),
+        # The gate cannot tell which repository or index is meant. 闸门判断不了是哪个仓库、哪份暂存区。
+        ("GIT_INDEX_FILE=/tmp/i git commit -m x", "override"),
+        ("GIT_DIR=/x/.git git commit -m x", "override"),
+        ("git --git-dir=/x/.git commit -m x", "override"),
+        ("git --work-tree /x commit -m x", "override"),
+        ('cd "$REPO" && git commit -m x', "unknown-dir"),
+        ("cd - && git commit -m x", "unknown-dir"),
+        ('git -C "$D" commit -m x', "unknown-dir"),
+        # The gate cannot read the command. 闸门读不懂这条命令。
+        ('git commit -m "unterminated', "unparseable"),
+        ("git save", "shell-alias"),
+        # Wrappers and indirection. 包装命令和间接调用。
+        ("git diff --name-only | xargs git commit -m x", "pathspec"),
+        ("xargs git commit -m x", "pathspec"),
+        ("find . -maxdepth 0 -exec git commit -am wip \\;", "all"),
+        ("caffeinate -i git commit -am x", "all"),
+        ("function f { git commit -m x; }; git add -A; f", "unparseable"),
+        ("watch -n 60 git commit -m x", "unparseable"),
+        ("env -C ../other git commit -m x", "unknown-dir"),
+        ("trap 'git commit -am wip' EXIT; true", "all"),
+        ("trap 'git commit -m wip' EXIT; git add -A", "preceded"),
+        ("G=git; $G commit -am x", "unparseable"),
+        ("g\\it commit -am x", "all"),
+        ("bash <<'EOF'\ngit commit -am x\nEOF", "unparseable"),
+        ("echo 'git commit -am x' | bash", "unparseable"),
+        ("bash -c -- 'git commit -am x'", "all"),
+        ("nohup make fmt && git commit -m x", "preceded"),
+        ("git stash && git commit -m x", "preceded"),
+        # Quoting that must not hide a later line. 不能让引号把后面的行藏起来。
+        ("echo $'it\\'s'\ngit commit -am wip\necho done # that's it", "all"),
+        ("cat <<\\EOF > n.md\nIt's a note\nEOF\ngit commit -am wip\necho done # that's all", "all"),
+        ('echo "use cat <<EOF here"\ngit commit -am x\nEOF', "all"),
+        ("cat <<EOF\n$(git commit -am wip)\nEOF", "all"),
+        ('git commit -m "$(echo \')\' ; git add -A)"', "preceded"),
+        ("git commit -F <(git add -A; echo msg)", "preceded"),
+        ("f() { git commit -m x; }\ngit add -A\nf", "preceded"),
+        # Aliases. 别名。
+        ('cd "$(git rev-parse --show-toplevel)" && git ci -am x', "unknown-dir"),
+        ("git cm -m x", "all"),
+        ("git -c alias.zz='commit -a' zz -m x", "all"),
+        # More ways to point git elsewhere. 其他让 git 指向别处的写法。
+        ("env GIT_INDEX_FILE=/tmp/i git commit -m x", "override"),
+        ("GIT_WORK_TREE=/x git commit -m x", "override"),
+        ("git --bare commit -m x", "override"),
+        ("git --work-tree=/x commit -m x", "override"),
+        ("git commit --pathspec-from-file=list.txt -m x", "partial"),
+        # The commit does not run where it is written. 提交不在它写的位置执行。
+        ("(sleep 1; git commit -m x) & git add -A; wait", "preceded"),
+        ("while :; do git commit -m x || break; git add -A; done", "preceded"),
+    ]
+
+    def test_cases(self):
+        for command, want in self.CASES:
+            with self.subTest(command=command):
+                attempts = inspect(command)
+                self.assertTrue(attempts, "no commit found")
+                problems = [p for a in attempts for p in a.problems]
+                self.assertIn(want, problems)
+
+    def test_second_commit_in_one_call_is_refused(self):
+        attempts = inspect("git commit -m a && git commit -m b")
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].problems, [])
+        self.assertIn("preceded", attempts[1].problems)
+
+
+class Tokenizer(unittest.TestCase):
+    def test_quoted_operator_is_a_word(self):
+        # A quoted ";" must not hide the "-a" after it. 引号里的 ";" 不能把后面的 "-a" 藏起来。
+        attempts = inspect('git commit -m ";" -a')
+        self.assertEqual(len(attempts), 1)
+        self.assertIn("all", attempts[0].problems)
+
+    def test_fd_redirect_is_not_a_pathspec(self):
+        attempts = inspect("git commit -m x 2>/dev/null")
+        self.assertEqual(attempts[0].problems, [])
+
+    def test_absurdly_deep_nesting_does_not_crash(self):
+        deep = "$(" * 400 + "true" + ")" * 400
+        self.assertEqual(inspect("git status " + deep), [])
+        self.assertIn("unparseable", inspect("git commit -m " + deep)[0].problems)
+
+    def test_unparseable_without_commit_is_ignored(self):
+        self.assertEqual(inspect('echo "unterminated'), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+{
+  "name": "taskgate",
+  "version": "0.1.0",
+  "description": "A task controller, seven single-purpose subagents, and a commit gate that blocks git commit until review and verify have both passed for the staged tree.",
+  "author": {
+    "name": "yfbyek"
+  },
+  "homepage": "https://github.com/yfbyek/taskgate",
+  "repository": "https://github.com/yfbyek/taskgate",
+  "license": "MIT",
+  "keywords": ["workflow", "subagents", "code-review", "commit-gate", "hooks"]
+}

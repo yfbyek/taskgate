@@ -1,0 +1,14 @@
+{
+  "name": "taskgate",
+  "description": "Home of the taskgate plugin: a task controller, seven single-purpose subagents, and a commit gate for Claude Code.",
+  "owner": {
+    "name": "yfbyek"
+  },
+  "plugins": [
+    {
+      "name": "taskgate",
+      "source": "./",
+      "description": "A task controller, seven single-purpose subagents, and a commit gate that blocks git commit until review and verify have both passed for the staged tree."
+    }
+  ]
+}
