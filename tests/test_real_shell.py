@@ -51,6 +51,8 @@ ALLOWED = [
     "git commit -m \"$(cd ../other && git log -1 --format=%s)\"",
     "set -eu\ngit commit -m ok",
     "git commit -m ok 2>&1 | cat",
+    'MSG="fix: one thing"; git commit -m "$MSG"',
+    "echo msg > ../m.txt; git commit -F ../m.txt",
 ]
 
 # Commands that would commit unreviewed content if they ran. Whatever the gate decides, it must not
@@ -95,6 +97,14 @@ UNSAFE = [
     "(sleep 1; git commit -m x) & git add -A; wait",
     "while :; do git commit -m x || break; git add -A; done",
     "for f in new.txt; do git add $f; done; git commit -m x",
+    "git commit --dry-run --no-dry-run -am x",
+    "$'\\x67it' commit -am x",
+    "c=commit; git $c -am x",
+    "MSG='update -a flag'; git commit -m $MSG",
+    "git config alias.zz 'commit -a'; git zz -m x",
+    "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz GIT_CONFIG_VALUE_0='commit -a' git zz -m x",
+    "env -S 'git commit -am x'",
+    'echo hi > "$(git add -A; echo out.txt)"; git commit -m x',
     # The other worktree's staged tree has verdicts too; a `cd` that does not really apply to the commit
     # must not make the gate check that tree instead.
     # 另一个 worktree 的暂存树也有结论；并不真正作用到提交上的 `cd` 不能让闸门去查那棵树。

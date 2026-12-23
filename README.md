@@ -122,10 +122,13 @@ The gate runs before every Bash call Claude makes. In order:
      commit run through `xargs` or `find -exec`;
    - any other command before the commit in the same Bash call (`cd` and read-only commands such as
      `git status` are fine), and a commit inside a loop, in the background, or in a `trap`;
-   - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `--git-dir`, `--work-tree`, `--bare`;
-   - a directory that depends on a variable or a command substitution;
+   - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*`, `--git-dir`, `--work-tree`, `--bare`;
+   - a directory that depends on a variable, a command substitution, or a `cd` that may not run;
+   - an unquoted `$VAR`, `$(...)` or glob among the commit's arguments, which the shell may split into
+     options (`-m "$MSG"` is fine, `-m $MSG` is not);
    - a command it cannot read reliably: unbalanced quotes, a shell fed its script on stdin, a program
-     name held in a variable, a wrapper program it does not know, a git alias that runs a shell command.
+     name or git subcommand held in a variable, a wrapper program it does not know, a git alias that
+     runs a shell command or is defined in the same call.
 3. The repository has `"gate": {"enabled": false}` in `.taskgate/config.json`: **allow**.
 4. It computes the hash of the staged tree (`git write-tree`) and looks for two records for exactly that
    hash, a review PASS and a verify PASS. Both there: **allow**.
@@ -311,10 +314,11 @@ claude plugin install taskgate@taskgate --scope project
      `find -exec` 运行的提交；
    - 同一次 Bash 调用里提交之前还有别的命令（`cd` 和 `git status` 这类只读命令除外），以及写在循环里、后台里、
      `trap` 里的提交；
-   - `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`--git-dir`、`--work-tree`、`--bare`；
-   - 目录取决于变量或命令替换；
-   - 它读不准的命令：引号不配对、从 stdin 读脚本的 shell、程序名放在变量里、不认识的包装程序、会执行 shell 命令的
-     git 别名。
+   - `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_CONFIG*`、`--git-dir`、`--work-tree`、`--bare`；
+   - 目录取决于变量、命令替换，或者一个不一定会执行的 `cd`；
+   - 提交的参数里有不带引号的 `$VAR`、`$(...)` 或通配符，shell 可能把它拆成选项（`-m "$MSG"` 可以，`-m $MSG` 不行）；
+   - 它读不准的命令：引号不配对、从 stdin 读脚本的 shell、程序名或 git 子命令放在变量里、不认识的包装程序、
+     会执行 shell 命令或在同一次调用里定义的 git 别名。
 3. 仓库在 `.taskgate/config.json` 里写了 `"gate": {"enabled": false}`：**放行**。
 4. 计算暂存树的哈希（`git write-tree`），查这个哈希有没有 review PASS 和 verify PASS 两条记录。都有：**放行**。
 5. 其余情况：**拦**。包括缺结论、结论是 FAIL、记录或配置文件读不了、目录不是仓库，以及闸门自身的任何错误。

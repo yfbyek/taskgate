@@ -39,6 +39,41 @@ _WORD_END = " \t\r\n;&|()<>"
 _MAX_NESTING = 50  # levels of $( ) inside $( ); deeper than this is not a real command / 再深就不是正常命令了
 
 
+class _Loose(str):
+    """A word holding an unquoted expansion or glob (`$VAR`, `$(...)`, `*`, `{a,b}`): the shell may turn it
+    into several words, or into something else entirely, when the command runs.
+    含有不带引号的展开或通配符的单词（`$VAR`、`$(...)`、`*`、`{a,b}`）：命令执行时 shell 可能把它拆成几个词，
+    或者变成完全不同的东西。"""
+
+
+_ANSI_C = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+           "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def _ansi_c_escape(text, i):
+    """Decode the escape at `text[i]` (a backslash) inside `$'...'`. Returns (characters, next index).
+    解码 `$'...'` 里 `text[i]`（反斜杠）开始的转义。返回（字符，下一个下标）。"""
+    c = text[i + 1]
+    if c in _ANSI_C:
+        return _ANSI_C[c], i + 2
+    for lead, base, width in (("x", 16, 2), ("u", 16, 4), ("U", 16, 8)):
+        if c == lead:
+            j = i + 2
+            while j < len(text) and j < i + 2 + width and text[j] in "0123456789abcdefABCDEF":
+                j += 1
+            if j > i + 2:
+                return chr(int(text[i + 2:j], base) % 0x110000), j
+            return "\\" + c, i + 2
+    if c in "01234567":
+        j = i + 1
+        while j < len(text) and j < i + 4 and text[j] in "01234567":
+            j += 1
+        return chr(int(text[i + 1:j], 8) % 256), j
+    if c == "c" and i + 2 < len(text):
+        return chr(ord(text[i + 2]) & 0x1F), i + 3
+    return "\\" + c, i + 2
+
+
 def _arithmetic_end(text, at):
     """`text[at:]` starts with `$((`. Index of the last `)` when this is `$(( ... ))`, else None.
     `text[at:]` 以 `$((` 开头。确实是 `$(( ... ))` 时返回最后一个 `)` 的下标，否则返回 None。"""
@@ -84,7 +119,8 @@ def _scan(text, i, closer, level=0):
     A token is (kind, value, subs):
       "word"   one shell word with quotes removed. `subs` holds the token lists of the command
                substitutions inside it. A word whose value is None carries only the substitutions of
-               an unquoted here-document body.
+               an unquoted here-document body or of a redirection target. A word with an unquoted
+               expansion or glob in it is a _Loose string.
       "sep"    a command boundary: ; & | && || ( ) or a newline.
       "redir"  a redirection operator; the word after it is its target.
     Quoted operators stay words. Here-document bodies are consumed as data.
@@ -100,16 +136,19 @@ def _scan(text, i, closer, level=0):
     out = []
     word = None
     subs = []
+    loose = False  # the current word has an unquoted expansion or glob / 当前单词里有不带引号的展开或通配符
     pending = []  # here-documents announced on this line: (delimiter, quoted, strip tabs)
     depth = 0
     n = len(text)
 
     def flush():
-        nonlocal word, subs
+        nonlocal word, subs, loose
         if word is not None:
-            out.append(("word", "".join(word), subs))
+            value = "".join(word)
+            out.append(("word", _Loose(value) if loose else value, subs))
         word = None
         subs = []
+        loose = False
 
     def add(chars):
         nonlocal word
@@ -177,8 +216,8 @@ def _scan(text, i, closer, level=0):
                 if i >= n:
                     raise Unparseable("unterminated $' quote")
                 if text[i] == "\\" and i + 1 < n:
-                    add(text[i + 1])
-                    i += 2
+                    decoded, i = _ansi_c_escape(text, i)
+                    add(decoded)
                 elif text[i] == "'":
                     i += 1
                     break
@@ -206,6 +245,7 @@ def _scan(text, i, closer, level=0):
                     i += 1
         elif c == "`" or (c == "$" and text[i + 1:i + 2] == "("):
             i = substitution(i)
+            loose = True  # unquoted: its output is split into words / 不带引号：输出会被拆成多个词
         elif c in " \t\r":
             flush()
             i += 1
@@ -283,6 +323,8 @@ def _scan(text, i, closer, level=0):
                 out.append(("redir" if any(ch in _REDIRECT for ch in op) else "sep", op, []))
             i = j
         else:
+            if c in "$*?[{":
+                loose = True
             add(c)
             i += 1
     if closer is not None:
@@ -319,14 +361,22 @@ _ARGUMENT_FEEDERS = {"xargs", "find", "parallel"}
 # git subcommands that leave the index alone. 不动暂存区的 git 子命令。
 _GIT_READONLY = {"status", "log", "show", "diff", "rev-parse", "rev-list", "ls-files", "ls-tree", "write-tree",
                  "cat-file", "blame", "shortlog", "describe", "version", "help", "branch", "tag", "remote", "fetch",
-                 "config", "for-each-ref", "reflog", "grep", "check-ignore", "merge-base", "name-rev"}
+                 "for-each-ref", "reflog", "grep", "check-ignore", "merge-base", "name-rev", "show-ref",
+                 "ls-remote", "count-objects", "var", "diff-tree", "diff-index", "diff-files", "whatchanged"}
 # git built-ins; an alias cannot replace one, so no alias lookup is needed for them.
 # git 内置命令；别名不能覆盖内置命令，所以不用查别名。
 _GIT_BUILTINS = _GIT_READONLY | {
     "add", "am", "apply", "archive", "bisect", "bundle", "checkout", "cherry-pick", "clean", "clone",
-    "commit-graph", "commit-tree", "format-patch", "gc", "init", "merge", "mv", "notes", "pull", "push",
-    "rebase", "reset", "restore", "revert", "rm", "stash", "submodule", "switch", "update-index", "worktree",
+    "commit-graph", "commit-tree", "config", "format-patch", "gc", "init", "merge", "mv", "notes", "pull",
+    "push", "rebase", "reset", "restore", "revert", "rm", "stash", "submodule", "switch", "update-index",
+    "worktree", "stage", "read-tree", "checkout-index", "update-ref", "symbolic-ref", "hash-object", "fsck",
+    "prune", "repack", "pack-refs", "maintenance", "sparse-checkout", "range-diff", "cherry", "rerere",
+    "difftool", "mergetool", "filter-branch", "replace", "credential", "annotate", "send-email",
+    "request-pull", "bugreport", "show-branch",
+    # Common add-ons that are separate programs, not aliases. 常见的外部扩展命令，是独立程序，不是别名。
+    "lfs", "flow", "subtree", "svn", "gui", "filter-repo", "absorb",
 }
+_CONFIG_READ_FLAGS = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l", "get", "list"}
 # Environment variables that point git at another repository or index.
 # 会让 git 指向别的仓库或别的暂存区的环境变量。
 _REPO_ENV = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
@@ -337,6 +387,8 @@ _COMMIT_LONG_WITH_VALUE = {"--message", "--file", "--author", "--date", "--reuse
                            "--fixup", "--squash", "--template", "--cleanup", "--trailer"}
 _COMMIT_PARTIAL = ("--patch", "--interactive", "--include", "--only", "--pathspec-from-file")
 _LOOSE_COMMIT = re.compile(r"\bgit\b.*\bcommit\b", re.S)
+_PIPES = ("|", "|&")
+_GIT_INTERNALS = re.compile(r"(^|/)\.git(/|$)")
 
 
 class Attempt(object):
@@ -368,12 +420,14 @@ PROBLEM_TEXT = {
     "preceded": "another command in the same Bash call runs before `git commit`, or alongside it (a loop, `&`, "
                 "`trap`), and could change what is staged after this check. Run `git commit` as a Bash call of "
                 "its own (only `cd` may come first).",
-    "override": "GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, --git-dir, --work-tree or --bare points git somewhere "
-                "this check cannot follow.",
-    "unknown-dir": "the directory for the commit depends on a variable, a command substitution or `cd -`. Use a "
-                   "literal path.",
-    "unparseable": "the command could not be read reliably and it mentions git and commit. Run `git commit` as a "
-                   "plain command of its own.",
+    "override": "GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG*, --git-dir, --work-tree, --bare or "
+                "--config-env points git at a repository, index or configuration this check cannot follow.",
+    "unknown-dir": "the directory for the commit depends on a variable, a command substitution, `cd -` or a `cd` "
+                   "that may not run. Use `git -C <literal path> commit`, or `cd <literal path> && git commit`.",
+    "unparseable": "the command could not be read reliably and may be a commit: an unquoted `$VAR`, `$(...)` or "
+                   "glob among the arguments, a git subcommand held in a variable or defined as an alias in the "
+                   "same call, a wrapper program this check does not know, or quoting it cannot follow. Run "
+                   "`git commit` as a plain command of its own, with expansions in double quotes.",
     "shell-alias": "the git alias runs a shell command that commits. Use plain `git commit`.",
 }
 
@@ -385,6 +439,7 @@ class _State(object):
         self.home = home
         self.alias_lookup = alias_lookup
         self.prior = False  # a command that could change the index has been seen / 已出现可能改暂存区的命令
+        self.cd_in_chain = False  # the last cd came after `&&` / 最近一次 cd 接在 `&&` 后面
         self.attempts = []
 
 
@@ -410,6 +465,10 @@ def _commit_flags(args):
     """Problems in the arguments after `git commit`, or None for a commit that will not happen
     (--dry-run, --help). `git commit` 后面的参数有什么问题；不会真的提交时（--dry-run、--help）返回 None。"""
     problems = []
+    dry_run = False
+    if any(isinstance(arg, _Loose) for arg in args):
+        # `-m $MSG` becomes `-m fix -a` when MSG is "fix -a". `-m $MSG` 在 MSG 是 "fix -a" 时会变成 `-m fix -a`。
+        problems.append("unparseable")
     i = 0
     while i < len(args):
         arg = args[i]
@@ -419,8 +478,12 @@ def _commit_flags(args):
             break
         if arg.startswith("--"):
             name = arg.split("=", 1)[0]
-            if name in ("--dry-run", "--help"):
+            if name == "--help":
                 return None
+            if name == "--dry-run":
+                dry_run = True
+            elif len(name) > len("--no-d") and "--no-dry-run".startswith(name):
+                dry_run = False  # a later --no-dry-run turns it back into a real commit / 后面的 --no-dry-run 又变回真提交
             if name == "--all":
                 problems.append("all")
             elif any(option.startswith(name) for option in _COMMIT_PARTIAL):  # git accepts abbreviations
@@ -445,7 +508,7 @@ def _commit_flags(args):
         else:
             problems.append("pathspec")
         i += 1
-    return problems
+    return None if dry_run else problems
 
 
 def _git(args, env_words, state):
@@ -453,9 +516,13 @@ def _git(args, env_words, state):
     problems = []
     directory = state.dir
     inline_aliases = {}  # from `-c alias.name=value` / 来自 `-c alias.name=value`
+    outside_config = False  # configuration, and so aliases, may come from somewhere this check cannot read
     for word in env_words:
-        if word.split("=", 1)[0] in _REPO_ENV:
+        name = word.split("=", 1)[0]
+        if name in _REPO_ENV:
             problems.append("override")
+        elif name.startswith("GIT_CONFIG"):
+            outside_config = True
     sub, rest = None, []
     for _ in range(6):  # each round follows one alias / 每一轮展开一层别名
         i = 0
@@ -471,7 +538,11 @@ def _git(args, env_words, state):
                     inline_aliases[name] = value
                 i += 2
             elif arg in _GIT_OPTS_WITH_VALUE:
+                outside_config = outside_config or arg == "--config-env"
                 i += 2
+            elif arg.startswith("--config-env="):
+                outside_config = True
+                i += 1
             elif arg in ("--git-dir", "--work-tree"):
                 problems.append("override")
                 i += 2
@@ -487,6 +558,12 @@ def _git(args, env_words, state):
         sub, rest = args[i], args[i + 1:]
         if sub == "commit" or sub in _GIT_BUILTINS:
             break
+        if isinstance(sub, _Loose) or "$" in sub or "`" in sub:
+            # `git $CMD ...`: the subcommand is only known when the shell runs it.
+            # `git $CMD ...`：子命令要等 shell 执行时才知道。
+            state.attempts.append(Attempt(directory, problems + ["unparseable"]))
+            state.prior = True
+            return
         alias = inline_aliases.get(sub)
         if alias is None:
             if directory is None:
@@ -510,13 +587,29 @@ def _git(args, env_words, state):
             return
 
     if sub != "commit":
-        if sub not in _GIT_READONLY:
+        if sub not in _GIT_BUILTINS:
+            # Not a built-in and no alias found. If an alias could have been defined where this check
+            # cannot see it (earlier in this call, or in configuration from the environment), it may
+            # be a commit.
+            # 不是内置命令，也没查到别名。如果别名可能定义在这里看不到的地方（这次调用的前面，或者环境变量
+            # 带来的配置），它就可能是提交。
+            if outside_config:
+                state.attempts.append(Attempt(directory, problems + ["override"]))
+            elif state.prior:
+                state.attempts.append(Attempt(directory, problems + ["unparseable"]))
+        if sub == "config":
+            positional = [arg for arg in rest if not arg.startswith("-")]
+            if not (any(arg in _CONFIG_READ_FLAGS for arg in rest) or len(positional) <= 1):
+                state.prior = True  # it sets something, perhaps an alias / 它在写配置，可能是别名
+        elif sub not in _GIT_READONLY:
             state.prior = True
         return
     flag_problems = _commit_flags(rest)
     if flag_problems is None:
         return
     problems.extend(flag_problems)
+    if outside_config:
+        problems.append("override")
     if directory is None:
         problems.append("unknown-dir")
     if state.prior:
@@ -556,8 +649,9 @@ def _dispatch(head, rest, env_words, state):
     return True
 
 
-def _command(words, state):
-    """Classify one simple command and update the state. 判断一条简单命令是什么，并更新状态。"""
+def _command(words, state, before=None, after=None):
+    """Classify one simple command and update the state. `before` and `after` are the operators on
+    either side of it. 判断一条简单命令是什么，并更新状态。`before`、`after` 是它两边的操作符。"""
     # Substitutions run before the command they sit in, in a subshell of their own.
     # 命令替换先于所在的命令执行，而且在自己的子 shell 里。
     for _, subs in words:
@@ -567,10 +661,13 @@ def _command(words, state):
             state.dir = saved
     argv = [word for word, _ in words if word is not None]
     env_words = []
+    in_branch = False  # inside then / else / do: this command may not run / 在 then、else、do 里：这条命令不一定执行
     i = 0
     while i < len(argv):
         if _ASSIGN.match(argv[i]):
             env_words.append(argv[i])
+        elif argv[i] in ("then", "else", "elif", "do"):
+            in_branch = True
         elif argv[i] in _LOOPS:
             state.prior = True  # a loop body runs again after whatever follows it / 循环体会在后面的命令之后再跑
         elif argv[i].startswith("-") and i > 0 and argv[i - 1] == "time":
@@ -585,12 +682,20 @@ def _command(words, state):
     if _dispatch(head, rest, env_words, state):
         return
     if head in ("cd", "pushd"):
-        if not rest:
+        if before in _PIPES or after in _PIPES:
+            return  # each side of a pipe is a subshell; the cd ends with it / 管道两边各是子 shell，cd 随它结束
+        if before == "||" or in_branch:
+            state.dir = None  # the cd may not happen / 这个 cd 不一定执行
+        elif not rest:
             state.dir = state.home
         elif rest[0] == "-":
             state.dir = None
         else:
             state.dir = _resolve(state.dir, rest[0], state.home)
+        # After `a && cd x`, the cd happened only if `a` succeeded. That is still certain for commands
+        # joined on by `&&`, and not for anything after another operator.
+        # `a && cd x` 里的 cd 只有 `a` 成功才执行。用 `&&` 接在后面的命令仍然可以确定，隔了别的操作符就不行。
+        state.cd_in_chain = before == "&&"
     elif head == "popd":
         state.dir = None
     elif head == "trap":
@@ -603,6 +708,20 @@ def _command(words, state):
         state.prior = True
     elif head in _HARMLESS:
         return
+    elif head == "env" and any(w in ("-S", "--split-string") or w.startswith(("-S", "--split-string="))
+                               for w in rest):
+        # `env -S 'git commit ...'` runs the string as a command line. `env -S '...'` 把字符串当命令行执行。
+        for k, word in enumerate(rest):
+            if word in ("-S", "--split-string"):
+                _walk(" ".join(rest[k + 1:]), state)
+                break
+            if word.startswith("--split-string="):
+                _walk(" ".join([word.split("=", 1)[1]] + rest[k + 1:]), state)
+                break
+            if word.startswith("-S"):
+                _walk(" ".join([word[2:]] + rest[k + 1:]), state)
+                break
+        state.prior = True
     else:
         # Some other program. It may be a wrapper that runs git: env, sudo, xargs, find -exec, ...
         # 别的程序。它可能是个会去运行 git 的包装命令：env、sudo、xargs、find -exec 等。
@@ -632,21 +751,30 @@ def _command(words, state):
 
 def _walk_tokens(tokens, state):
     current = []
-    skip_target = False
+    redirect = None  # the redirection operator whose target comes next / 下一个词是它的目标的重定向符
+    writes_config = False  # the current command redirects output into .git/ or to a computed path
+    before = None  # the operator before the current command / 当前命令前面的操作符
     groups = []  # one entry per open "(": the directory to restore, and where its attempts start
     mark = len(state.attempts)  # attempts made by the most recent command or group / 最近一条命令或一组括号的提交
 
-    def run():
-        nonlocal current, mark
+    def run(after):
+        nonlocal current, mark, writes_config
         if current:
             mark = len(state.attempts)
-            _command(current, state)
+            _command(current, state, before, after)
+            if writes_config:
+                state.prior = True  # it may have written git configuration or hooks / 它可能写了 git 的配置或钩子
         current = []
+        writes_config = False
 
     for kind, value, subs in tokens:
         if kind == "sep":
-            run()
-            skip_target = False
+            run(value)
+            redirect = None
+            if state.cd_in_chain and value != "&&":
+                state.dir = None
+                state.cd_in_chain = False
+            before = value
             if value == "(":
                 groups.append((state.dir, len(state.attempts)))
             elif value == ")":
@@ -658,12 +786,21 @@ def _walk_tokens(tokens, state):
                     attempt.add("preceded")
                 state.prior = True
         elif kind == "redir":
-            skip_target = True
-        elif skip_target:
-            skip_target = False  # the redirection target / 重定向的目标
+            redirect = value
+        elif redirect is not None:
+            # The redirection target: not an argument, but substitutions inside it still run, and
+            # output sent into .git/ (or to a path only the shell knows) can change how git behaves.
+            # 重定向的目标：不是参数，但里面的命令替换照样执行；输出写进 .git/（或只有 shell 才知道的路径）
+            # 可能改变 git 的行为。
+            if subs:
+                current.append((None, subs))
+            if ">" in redirect and value is not None and (
+                    _GIT_INTERNALS.search(value) or isinstance(value, _Loose) or "$" in value or "`" in value):
+                writes_config = True
+            redirect = None
         else:
             current.append((value, subs))
-    run()
+    run(None)
 
 
 def _walk(text, state):
@@ -691,8 +828,9 @@ def git_alias(directory, name):
 def inspect_command(command, cwd, home=None, alias_lookup=git_alias):
     """Every `git commit` in a Bash command, in the order it is written.
     一条 Bash 命令里的每一次 `git commit`，按书写顺序。"""
-    # Quotes and backslashes can split the word: g\it, 'g'it. 引号和反斜杠能把这个词拆开：g\it、'g'it。
-    if not re.search(r"\bgit\b", re.sub(r"[\\'\"]", "", command)):
+    # Quotes and backslashes can split the word (g\it, 'g'it), and $'...' can spell it in escapes.
+    # 引号和反斜杠能把这个词拆开（g\it、'g'it），$'...' 还能用转义把它拼出来。
+    if not re.search(r"\bgit\b", re.sub(r"[\\'\"]", "", command)) and "$'" not in command:
         return []
     state = _State(command, cwd, home or os.path.expanduser("~"), alias_lookup)
     _walk(command, state)

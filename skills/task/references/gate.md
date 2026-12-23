@@ -13,11 +13,15 @@ that it cannot tie to a review PASS and a verify PASS.
    - any other command before the commit in the same Bash call (`cd` and read-only commands such as
      `git status` are fine), because the gate looks at the staged tree before the call starts; the same
      goes for a commit inside a loop, in the background (`&`) or in a `trap`;
-   - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `--git-dir`, `--work-tree`, `--bare`;
-   - a directory that depends on a variable or a command substitution;
+   - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*`, `--git-dir`, `--work-tree`, `--bare`,
+     `--config-env`;
+   - a directory that depends on a variable, a command substitution, or a `cd` that may not run
+     (after `||`, inside `if`);
+   - an unquoted `$VAR`, `$(...)` or glob among the commit's arguments, since the shell may split it
+     into options (write `-m "$MSG"`, not `-m $MSG`);
    - a command the gate cannot read reliably: unbalanced quotes, a shell fed its script on stdin, a
-     program name held in a variable, a wrapper program it does not know, a git alias that runs a shell
-     command.
+     program name or git subcommand held in a variable, a wrapper program it does not know, a git alias
+     that runs a shell command or is defined in the same call.
 3. The repository has `"gate": {"enabled": false}` in `.taskgate/config.json`: allow.
 4. The gate takes the hash of the staged tree (`git write-tree`) and looks for two records for exactly
    that hash: review PASS and verify PASS. Both present: allow.

@@ -42,6 +42,8 @@ class NotACommit(unittest.TestCase):
         "git st",
         "python3 -c 'print(1)'",
         "man git commit",
+        "make build && git lfs pull",
+        "git commit --dry-run -a",
         "gh pr create --body $'Don\\'t forget to git commit later'",
         "cat <<'END-NOTES' > notes.md\nIt's a note about git commit\nEND-NOTES",
         "cat <<\\EOF > n.md\nIt's about git commit\nEOF",
@@ -104,6 +106,13 @@ class CleanCommit(unittest.TestCase):
         ("time -p git commit -m x", CWD),
         ("noglob git commit -m x", CWD),
         ("git commit -m x |& tee commit.log", CWD),
+        ('git commit -m "$MSG"', CWD),
+        ('git commit -m "$(date +%F) release"', CWD),
+        ("echo msg > /tmp/m.txt; git commit -F /tmp/m.txt", CWD),
+        ("git config user.email && git commit -m x", CWD),
+        ("cd pkg && cd inner && git commit -m x", CWD + "/pkg/inner"),
+        ("test -d pkg && cd pkg && git commit -m x", CWD + "/pkg"),
+        ("cd ../other | cat; git commit -m x", CWD),
         ('git commit -m "v$((1 + 2))"', CWD),
         # A directory change inside a subshell or a substitution stays there.
         # 子 shell 和命令替换里的 cd 不影响外面。
@@ -196,6 +205,27 @@ class RefusedCommit(unittest.TestCase):
         ("git --bare commit -m x", "override"),
         ("git --work-tree=/x commit -m x", "override"),
         ("git commit --pathspec-from-file=list.txt -m x", "partial"),
+        # Options and words whose meaning is only known when the shell runs them.
+        # 要等 shell 执行时才知道含义的选项和单词。
+        ("git commit --dry-run --no-dry-run -am x", "all"),
+        ("$'\\x67it' commit -am x", "all"),
+        ("c=commit; git $c -am x", "unparseable"),
+        ('git "$SUB" -m x', "unparseable"),
+        ("git commit -m $MSG", "unparseable"),
+        ("git commit -m x $EXTRA", "unparseable"),
+        ("git commit -m $(cat msg.txt)", "unparseable"),
+        ("env -S 'git commit -am x'", "all"),
+        # Aliases and configuration set up on the way. 顺手设置的别名和配置。
+        ("git config alias.zz 'commit -a'; git zz -m x", "unparseable"),
+        ("echo '[alias] zz = commit -a' >> .git/config; git zz -m x", "unparseable"),
+        ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz GIT_CONFIG_VALUE_0='commit -a' git zz -m x", "override"),
+        ("GIT_CONFIG_GLOBAL=/tmp/other git commit -m x", "override"),
+        ("git --config-env=alias.zz=ZZ zz -m x", "override"),
+        ('echo hi > "$(git add -A; echo out.txt)"; git commit -m x', "preceded"),
+        # A cd that may not happen. 不一定会执行的 cd。
+        ("false && cd ../other; git commit -m x", "unknown-dir"),
+        ("true || cd ../other; git commit -m x", "unknown-dir"),
+        ("if true; then cd ../other; fi; git commit -m x", "unknown-dir"),
         # The commit does not run where it is written. 提交不在它写的位置执行。
         ("(sleep 1; git commit -m x) & git add -A; wait", "preceded"),
         ("while :; do git commit -m x || break; git add -A; done", "preceded"),
