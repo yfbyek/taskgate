@@ -30,6 +30,9 @@ HOOKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hooks")
 GITCONFIG = """[alias]
 \tci = commit
 \tcm = -c commit.verbose=false commit -a
+\tst = status
+[alias "cx"]
+\tcommand = commit -a
 [user]
 \tname = real-shell
 \temail = real-shell@example.invalid
@@ -104,6 +107,25 @@ UNSAFE = [
     "git config alias.zz 'commit -a'; git zz -m x",
     "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.zz GIT_CONFIG_VALUE_0='commit -a' git zz -m x",
     "env -S 'git commit -am x'",
+    "command env -S 'git commit -am x'",
+    "X='--no-dry-run -a'; git commit --dry-run $X -m x",
+    'F=a; git commit "-${F}m" x',
+    'CMD="git commit -am x"; $CMD',
+    "CMD='git commit -am x'; command $CMD",
+    'SUB=commit; G=git; "$G" "$SUB" -am x',
+    "echo commit -am x | xargs git",
+    "$'git\\0junk' commit -am x",
+    "git config alias.zz 'commit -a' --get; git zz -m x",
+    "git config alias.st 'commit -a'; git st -m x",
+    "echo '[alias] zz = commit -a' >> ~/.gitconfig; git zz -m x",
+    "echo '[alias] st = commit -a' >> ~/.gitconfig; git st -m x",
+    "echo '[alias] ci = commit -a' >> ~/.gitconfig; git ci -m x",
+    "printf '[alias]\\nzz = commit -a\\n' > ../inc.cfg; git -c include.path=../inc.cfg zz -m x",
+    "git -c ALIAS.zz='commit -a' zz -m x",
+    "git -c alias.zz='commit -a' ZZ -m x",
+    "git -c alias.zz.command='commit -a' zz -m x",
+    "git cx -m x",
+    "git config alias.subtree 'commit -a'; git subtree -m x",
     'echo hi > "$(git add -A; echo out.txt)"; git commit -m x',
     # The other worktree's staged tree has verdicts too; a `cd` that does not really apply to the commit
     # must not make the gate check that tree instead.
@@ -124,11 +146,15 @@ class RealShell(unittest.TestCase):
         if not shutil.which("bash") or not shutil.which("git"):
             raise unittest.SkipTest("needs bash and git")
         cls.base = os.path.realpath(tempfile.mkdtemp(prefix="taskgate-real-"))
-        config = os.path.join(cls.base, "gitconfig")
+        # The global configuration is $HOME/.gitconfig, so that a command writing there is seen by git.
+        # 全局配置就是 $HOME/.gitconfig，这样往那里写的命令 git 才读得到。
+        config = os.path.join(cls.base, ".gitconfig")
         with open(config, "w") as handle:
             handle.write(GITCONFIG)
-        cls.env = dict(os.environ, GIT_CONFIG_GLOBAL=config, GIT_CONFIG_NOSYSTEM="1", HOME=cls.base,
+        cls.env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", HOME=cls.base,
                        CLAUDE_PLUGIN_DATA=os.path.join(cls.base, "plugin-data"))
+        for name in ("GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"):
+            cls.env.pop(name, None)
         cls.count = 0
 
     @classmethod

@@ -122,13 +122,18 @@ The gate runs before every Bash call Claude makes. In order:
      commit run through `xargs` or `find -exec`;
    - any other command before the commit in the same Bash call (`cd` and read-only commands such as
      `git status` are fine), and a commit inside a loop, in the background, or in a `trap`;
-   - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*`, `--git-dir`, `--work-tree`, `--bare`;
-   - a directory that depends on a variable, a command substitution, or a `cd` that may not run;
+   - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*`, `--git-dir`, `--work-tree`, `--bare`,
+     and anything that changes which configuration git reads: `HOME`, `XDG_CONFIG_HOME`, `PATH`,
+     `-c include.path=...`;
+   - a directory that depends on a variable, a command substitution, or a `cd` that may not run (after
+     `||`, or inside `if`, a loop, `case` or a function);
    - an unquoted `$VAR`, `$(...)` or glob among the commit's arguments, which the shell may split into
-     options (`-m "$MSG"` is fine, `-m $MSG` is not);
-   - a command it cannot read reliably: unbalanced quotes, a shell fed its script on stdin, a program
-     name or git subcommand held in a variable, a wrapper program it does not know, a git alias that
-     runs a shell command or is defined in the same call.
+     options, and an expansion inside an option itself (`-m "$MSG"` is fine; `-m $MSG` and `"-${X}m"`
+     are not);
+   - a command it cannot read reliably: unbalanced quotes, a shell fed its script on stdin, `env -S`, a
+     program name or git subcommand held in a variable, a wrapper program it does not know, a git alias
+     that runs a shell command, and a git alias used after the same call changed git configuration or
+     wrote a file.
 3. The repository has `"gate": {"enabled": false}` in `.taskgate/config.json`: **allow**.
 4. It computes the hash of the staged tree (`git write-tree`) and looks for two records for exactly that
    hash, a review PASS and a verify PASS. Both there: **allow**.
@@ -179,7 +184,8 @@ change through `rules.md` and `checks`.
 - **It only sees Claude's Bash calls.** A commit you make in your own terminal, in an IDE, or through
   another tool is not checked. That is also the way out when you need one.
 - **It is a guardrail, not a security boundary.** It stops an agent that forgets or hurries. It does not
-  stop one that sets out to get around it: a commit made inside a script or a Makefile target is not seen,
+  stop one that sets out to get around it: a commit made inside a script or a Makefile target, or by a
+  command put together from pieces so that the words `git` and `commit` never appear, is not seen,
   and the verdict records are ordinary files that could be written by hand. The block message tells Claude
   not to do either.
 - **Only `git commit` is gated.** `git merge`, `cherry-pick`, `revert`, `rebase` and `am` create commits
@@ -314,11 +320,13 @@ claude plugin install taskgate@taskgate --scope project
      `find -exec` 运行的提交；
    - 同一次 Bash 调用里提交之前还有别的命令（`cd` 和 `git status` 这类只读命令除外），以及写在循环里、后台里、
      `trap` 里的提交；
-   - `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_CONFIG*`、`--git-dir`、`--work-tree`、`--bare`；
-   - 目录取决于变量、命令替换，或者一个不一定会执行的 `cd`；
-   - 提交的参数里有不带引号的 `$VAR`、`$(...)` 或通配符，shell 可能把它拆成选项（`-m "$MSG"` 可以，`-m $MSG` 不行）；
-   - 它读不准的命令：引号不配对、从 stdin 读脚本的 shell、程序名或 git 子命令放在变量里、不认识的包装程序、
-     会执行 shell 命令或在同一次调用里定义的 git 别名。
+   - `GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_CONFIG*`、`--git-dir`、`--work-tree`、`--bare`，以及会改变
+     git 读哪份配置的写法：`HOME`、`XDG_CONFIG_HOME`、`PATH`、`-c include.path=...`；
+   - 目录取决于变量、命令替换，或者一个不一定会执行的 `cd`（在 `||` 后面，或者在 `if`、循环、`case`、函数里）；
+   - 提交的参数里有不带引号的 `$VAR`、`$(...)` 或通配符，shell 可能把它拆成选项；以及选项本身里有展开
+     （`-m "$MSG"` 可以，`-m $MSG` 和 `"-${X}m"` 不行）；
+   - 它读不准的命令：引号不配对、从 stdin 读脚本的 shell、`env -S`、程序名或 git 子命令放在变量里、不认识的包装
+     程序、会执行 shell 命令的 git 别名，以及同一次调用里改过 git 配置或写过文件之后再用的 git 别名。
 3. 仓库在 `.taskgate/config.json` 里写了 `"gate": {"enabled": false}`：**放行**。
 4. 计算暂存树的哈希（`git write-tree`），查这个哈希有没有 review PASS 和 verify PASS 两条记录。都有：**放行**。
 5. 其余情况：**拦**。包括缺结论、结论是 FAIL、记录或配置文件读不了、目录不是仓库，以及闸门自身的任何错误。
@@ -358,8 +366,9 @@ subagent 的定义在 [agents/](agents/)。可以把某一个复制到项目的 
 ## 局限
 
 - **只看得到 Claude 的 Bash 调用。** 你在自己的终端、IDE 或别的工具里做的提交不受检查。需要绕开时这也是出口。
-- **是护栏，不是安全边界。** 它拦得住忘了或赶进度的 agent，拦不住存心绕过的：藏在脚本或 Makefile 目标里的提交它
-  看不见，结论记录是普通文件，可以手写。拦截提示里会告诉 Claude 两样都不要做。
+- **是护栏，不是安全边界。** 它拦得住忘了或赶进度的 agent，拦不住存心绕过的：藏在脚本或 Makefile 目标里的提交，
+  或者用零碎片段拼出来、全程不出现 `git` 和 `commit` 这两个词的命令，它看不见；结论记录是普通文件，可以手写。
+  拦截提示里会告诉 Claude 两样都不要做。
 - **只管 `git commit`。** `git merge`、`cherry-pick`、`revert`、`rebase`、`am` 产生的提交不过闸门。
 - **会重新暂存文件的 git 钩子只能事后发现。** pre-commit 钩子改了暂存区（lint-staged 这类工具会这样做）时，提交里
   就有没审过的内容。taskgate 在提交之后发现并警告，但拦不住。

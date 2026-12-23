@@ -14,14 +14,17 @@ that it cannot tie to a review PASS and a verify PASS.
      `git status` are fine), because the gate looks at the staged tree before the call starts; the same
      goes for a commit inside a loop, in the background (`&`) or in a `trap`;
    - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_CONFIG*`, `--git-dir`, `--work-tree`, `--bare`,
-     `--config-env`;
+     `--config-env`, and anything that changes which configuration git reads: `HOME`, `XDG_CONFIG_HOME`,
+     `PATH`, `-c include.path=...`;
    - a directory that depends on a variable, a command substitution, or a `cd` that may not run
-     (after `||`, inside `if`);
+     (after `||`, or inside `if`, a loop, `case` or a function);
    - an unquoted `$VAR`, `$(...)` or glob among the commit's arguments, since the shell may split it
-     into options (write `-m "$MSG"`, not `-m $MSG`);
-   - a command the gate cannot read reliably: unbalanced quotes, a shell fed its script on stdin, a
-     program name or git subcommand held in a variable, a wrapper program it does not know, a git alias
-     that runs a shell command or is defined in the same call.
+     into options, and an expansion inside an option itself (write `-m "$MSG"`, not `-m $MSG` and not
+     `"-${X}m"`);
+   - a command the gate cannot read reliably: unbalanced quotes, a shell fed its script on stdin,
+     `env -S`, a program name or git subcommand held in a variable, a wrapper program it does not know,
+     a git alias that runs a shell command, and a git alias used after the same call changed git
+     configuration or wrote a file (use plain `git commit`, not an alias).
 3. The repository has `"gate": {"enabled": false}` in `.taskgate/config.json`: allow.
 4. The gate takes the hash of the staged tree (`git write-tree`) and looks for two records for exactly
    that hash: review PASS and verify PASS. Both present: allow.
@@ -79,7 +82,7 @@ wrong, the user decides what to do about it.
 
 闸门是每次 Bash 调用前运行的 hook：不是 `git commit` 的一律放行；`git commit` 要么提交的不是暂存树（`-a`、带路径、
 `--patch`、经 `xargs` 调用等）、要么同一次调用里前面还有别的命令（或者提交在循环、后台、`trap` 里）、要么判断不出仓库
-或读不懂命令，直接拦；仓库在配置里关了闸门则放行；否则取暂存树哈希，查这个哈希有没有 review PASS 和 verify PASS
+或读不懂命令（选项里有展开、程序名放在变量里、`env -S`、同一次调用里改过配置或写过文件之后再用别名等），直接拦；仓库在配置里关了闸门则放行；否则取暂存树哈希，查这个哈希有没有 review PASS 和 verify PASS
 两条记录，都有才放行，其余全拦，包括闸门自己出错。
 结论由另一个 hook 在 review、verify 交回时记录：agent 类型要对、结论行必须是报告最后一行且格式完全符合、行里的树哈希
 要等于当时的暂存树、PASS 还要求工作区和暂存树一致。报告提到了结论却不是以合格的结论结尾时，这个 agent 之前对当前暂存树
