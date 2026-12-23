@@ -84,9 +84,9 @@ refusals are exercised only by the plugin's own tests (`tests/walkthrough.sh`).
 - **PASS does not mean nothing is left to decide.** Two review reports said PASS while carrying
   `owner-decision` findings. The hook reads only PASS or FAIL, so it would have let the `fmtTime` commit
   through at 06:28. The commit waited because the controller followed its instructions.
-- **CI did not run.** The branch was not pushed; the workflow runs on pushes and pull requests to
-  `main`. For this document the final commit was exported and run locally: `gofmt` clean, `go vet`
-  exit 0, `go test ./... -race` passing in 9 packages, Vitest 66 of 66.
+- **CI ran only afterwards.** During the run the branch was unpushed, so every verdict rests on local
+  checks. It was pushed later as [pull request 1](https://github.com/yfbyek/arena-exchange/pull/1), where
+  all four CI jobs passed: Go with end-to-end tests, web, Docker images and browser tests.
 - **"Read-only" agents still touched the machine.** Per the ledger, review and fact-check agents created
   and dropped temporary MySQL databases, ran 16 CPU busy loops for about three minutes, and left 5 zombie
   processes in a running container.
@@ -105,5 +105,5 @@ refusals are exercised only by the plugin's own tests (`tests/walkthrough.sh`).
 - **闸门拦了什么：** 什么都没拦。日志里三次判断都是放行。真正起作用的是「结论按暂存树的哈希存」：两次改注释之后，旧树上的两对 PASS 都不再算数，
   控制器重跑了 review 和 verify 才提交，所以 hook 没有机会拒绝。hook 的拒绝行为目前只由插件自己的测试覆盖。
 - **局限：** 样本只有三个任务，没有对照；小改动很慢（135 行的测试文件从下指令到提交用了 27 分钟）；review 给 PASS 时仍可能带着要所有者决定的事项，
-  而 hook 只看 PASS 或 FAIL；分支没有推送，CI 没有跑过这三个提交（最终提交在本地导出后复跑通过）；「只读」的 agent 仍然动了本机
+  而 hook 只看 PASS 或 FAIL；试跑时分支没有推送，结论全靠本地检查，事后推送并开了 PR #1，CI 四个任务全部通过；「只读」的 agent 仍然动了本机
   （建过临时数据库、跑过 CPU 压力循环、在容器里留下 5 个僵尸进程）；闸门日志和台账都只在本地，从克隆出来的仓库只能核对三个提交和它们的树哈希。
